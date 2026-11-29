@@ -59,6 +59,9 @@ async function migrate() {
   // trade or close the same account at once.
   await getPool().query("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS run_lock_until TIMESTAMPTZ");
   await getPool().query("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS run_lock_owner TEXT");
+  // The engine book (its decisionDate) the account last traded to the end. An account is due until it has
+  // traded the current book, so a new book is traded even on a day the account already ran.
+  await getPool().query("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS last_book_date TEXT");
   await getPool().query(`
     CREATE TABLE IF NOT EXISTS activity (
       id BIGSERIAL PRIMARY KEY,
@@ -260,13 +263,27 @@ async function listTradable() {
   return result.rows;
 }
 
-async function markRun(id, { peakEquity, lastRebalanceDay, halted, lastError, pausedReason = null }) {
+/** `lastBookDate` is written only when given; leaving it out keeps the stored value. */
+async function markRun(id, { peakEquity, lastRebalanceDay, halted, lastError, pausedReason = null, lastBookDate = null }) {
   await getPool().query(
     `UPDATE accounts
-        SET peak_equity = $2, last_rebalance_day = $3, halted = $4, last_error = $5, paused_reason = $6, last_run_at = NOW()
+        SET peak_equity = $2, last_rebalance_day = $3, halted = $4, last_error = $5, paused_reason = $6,
+            last_book_date = COALESCE($7::text, last_book_date), last_run_at = NOW()
       WHERE id = $1`,
-    [id, peakEquity, lastRebalanceDay, halted, lastError, pausedReason]
+    [id, peakEquity, lastRebalanceDay, halted, lastError, pausedReason, lastBookDate]
   );
+}
+
+/**
+ * Coins the bot has a successful order for on this account (activity kind 'order', ok), from their
+ * BingX symbols (BTC-USDT -> BTC). One query per account run.
+ */
+async function tradedCoins(accountId) {
+  const result = await getPool().query(
+    "SELECT DISTINCT symbol FROM activity WHERE account_id = $1 AND kind = 'order' AND ok IS TRUE AND symbol LIKE '%-USDT'",
+    [accountId]
+  );
+  return result.rows.map((row) => String(row.symbol).replace(/-USDT$/, ""));
 }
 
 async function deleteAccount(id) {
@@ -284,6 +301,7 @@ function publicAccount(row) {
     startedEquity: row.started_equity,
     peakEquity: row.peak_equity,
     lastRebalanceDay: row.last_rebalance_day,
+    lastBookDate: row.last_book_date ?? null,
     lastRunAt: row.last_run_at,
     lastError: row.last_error,
     createdAt: row.created_at,
@@ -344,6 +362,7 @@ module.exports = {
   secretOf,
   listTradable,
   markRun,
+  tradedCoins,
   deleteAccount,
   publicAccount,
   getPool,
